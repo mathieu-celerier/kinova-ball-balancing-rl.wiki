@@ -21,25 +21,42 @@ With `timestep = 0.002 s` and `decimation = 5`, each history entry is separated 
 
 Joint:
 
-- relative joint positions
+- relative joint positions, computed as `q - q_0`
 - relative joint velocities
 - end-effector position in world frame
 - end-effector orientation in world frame
 - end-effector linear velocity in world frame
 - end-effector angular velocity in world frame
-- end-effector F/T wrench
+- end-effector F/T wrench, compensated for the static racquet-side weight
+- previous network action
 
 Cartesian:
 
-- end-effector position in world frame
-- end-effector orientation in world frame
+- end-effector position relative to the episode nominal pose, computed as `p - p_0`
+- end-effector orientation relative to the episode nominal orientation, computed as `q * conjugate(q_0)`
 - end-effector linear velocity in world frame
 - end-effector angular velocity in world frame
-- end-effector F/T wrench
+- end-effector F/T wrench, compensated for the static racquet-side weight
+- previous network action
+
+For the Cartesian actor, the observation term names remain `ee_pos` and `ee_quat`,
+but their values are relative to the nominal racquet pose instead of absolute
+world-frame pose values. The relative quaternion is normalized and kept with a
+positive scalar component for sign consistency.
+
+The F/T observation is built from the raw MuJoCo force and torque sensors minus
+the wrench induced by the weight of the bodies attached after the sensor:
+`FT_sensor_wrench`, `plate`, and `FT_sensor_imu`. No reset-time F/T bias is
+estimated in simulation.
 
 ### Critic Observations
 
-The critic receives privileged ball state:
+The critic receives the robot-side observation terms plus privileged ball state.
+Unlike the Cartesian actor, the critic keeps the absolute end-effector pose
+terms. This preserves full simulation state access for value learning while the
+deployed actor remains limited to the intended policy inputs.
+
+Privileged ball terms:
 
 - ball position in plate frame
 - ball linear velocity in plate frame
@@ -59,11 +76,14 @@ Training noise is injected into actor observations:
 - end-effector angular velocity: `[-0.1, 0.1]`
 - F/T wrench: `[-0.1, 0.1]`
 
+Previous actions are included as deterministic history terms and are not
+randomized by observation noise.
+
 ## Actions
 
 ### Joint-Space Variant
 
-The joint-space variant uses `JointPositionActionCfg` over all joints with:
+By default, the joint-space variant uses `JointPositionActionCfg` over all joints with:
 
 - per-joint scales derived from Kinova actuator limits using `0.25 * effort_limit / stiffness`
 - default offsets enabled
@@ -73,23 +93,49 @@ The resulting action scales are:
 - `joint_1` to `joint_4`: `0.59375`
 - `joint_5` to `joint_7`: `0.75`
 
-### Cartesian Variant
-
-The Cartesian variant uses `InitialFramePositionAction`, which anchors commands to the initial end-effector frame pose of the episode.
-
-The implemented command law is:
+The optional `joint_action.use_nullspace_torque` mode switches the joint variant
+to effort actuators while keeping the same 7D policy interface and the same
+network-side target semantics:
 
 ```text
-x_ref = x_0 + a * delta_pos_scale
+q_rl = q_0 + S * a
+tau = tau_rl + tau_ns
+tau_rl = Kp * (q_rl - q) - Kd * qdot
+tau_ns = N * (Kp_ns * (q_ns - q) - Kd_ns * qdot)
+```
+
+Here `N` is the damped Jacobian null-space projector of `racquet_frame`.
+`q_ns` is selected randomly from the pre-sampled list of racquet-compatible
+null-space postures and is resampled during the episode with
+`joint_action.nullspace_resample_interval_s`. The final torque command is
+clipped by the actuator effort limits.
+
+### Cartesian Variant
+
+The Cartesian variant uses `NullspaceTorqueAction`, which anchors commands to the initial racquet frame pose of the episode and outputs joint torques through the operational-space controller.
+
+The policy action is 6D and interpreted as relative pose deltas:
+
+```text
+p_ref = p_0 + delta_pos_scale * a_pos
+R_ref = Exp(delta_ori_scale * a_rot) R_0
 ```
 
 with:
 
-- `x_0`: initial end-effector position
-- `a`: policy action
-- `delta_pos_scale = 0.04`
+- `p_0, R_0`: initial racquet pose at the start of the episode
+- `a_pos`: the first 3 action components
+- `a_rot`: the last 3 action components, interpreted in angle-axis form
+- `delta_pos_scale = 0.05`
+- `delta_ori_scale = 0.5`
 
-The code also stores the initial orientation reference, and the IK objective keeps that orientation active with `orientation_weight = 1.0`.
+Those pose targets are then tracked by the Cartesian torque controller with the null-space posture term described below.
+
+The Cartesian null-space posture target uses the same pre-sampled
+racquet-compatible posture list as the optional joint torque mode. It is
+resampled during the episode with
+`cartesian_action.nullspace_resample_interval_s`, so the null-space term does
+not stay tied to a single reset-time posture.
 
 ## Reward Terms
 
